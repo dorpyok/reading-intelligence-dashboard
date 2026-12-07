@@ -313,6 +313,9 @@ def build_semantic_metadata_record(row: pd.Series) -> dict[str, Any]:
         "canonical_book_id": row.get("canonical_book_id"),
         "title": clean_text(row.get("title")),
         "author": clean_text(row.get("author")),
+        # Preserve description separately for reporting and diagnostics.
+        # The same cleaned source description is also included in semantic_text.
+        "description": clean_text(row.get("description")),
         "semantic_text": semantic_text,
         "cleaned_subjects": subjects,
         "subject_count": len(subjects),

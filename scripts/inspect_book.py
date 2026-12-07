@@ -99,6 +99,14 @@ LEIDEN_SUMMARY_PATH = (
     / "leiden_community_summary.csv"
 )
 
+BOOK_THEME_PROFILES_PATH = (
+    PROJECT_ROOT
+    / "data"
+    / "processed"
+    / "canonical"
+    / "book_theme_profiles.csv"
+)
+
 
 # ============================================================================
 # Configuration
@@ -212,6 +220,25 @@ def similarity_score(
         normalize_title(query),
         normalize_title(candidate),
     ).ratio()
+
+
+def extract_description_from_semantic_text(value: object) -> str:
+    """Extract only the labeled description from a semantic text record.
+
+    Older semantic_books.csv artifacts may not have a dedicated description
+    column. In that case, never treat the entire semantic representation
+    (title, author, subjects, and description) as if it were the description.
+    """
+    if value is None or pd.isna(value):
+        return ""
+
+    text = str(value)
+    match = re.search(
+        r"(?:^|\n)Description:\s*(.*?)(?=\n(?:Title|Author|Subjects):|$)",
+        text,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    return clean_display_text(match.group(1)) if match else ""
 
 
 def truncate_text(
@@ -709,6 +736,100 @@ def get_direct_community_books(
 
 
 # ============================================================================
+# Candidate theme profiles
+# ============================================================================
+
+
+def load_book_theme_profiles() -> pd.DataFrame:
+    """Load optional, precomputed candidate themes. Never rebuild them here."""
+    if not BOOK_THEME_PROFILES_PATH.exists():
+        return pd.DataFrame(
+            columns=[
+                "canonical_book_id", "theme", "theme_description",
+                "support_score", "evidence_source", "evidence_terms",
+                "supporting_neighbors",
+            ]
+        )
+
+    profiles = pd.read_csv(BOOK_THEME_PROFILES_PATH)
+    required = {"canonical_book_id", "theme"}
+    missing = required - set(profiles.columns)
+    if missing:
+        raise ValueError(
+            "Book theme profiles artifact is missing required columns: "
+            f"{sorted(missing)}"
+        )
+
+    return profiles
+
+
+def get_book_theme_candidates(
+    book_id: str,
+    theme_profiles: pd.DataFrame,
+    limit: int = 6,
+) -> list[dict]:
+    """Return ranked candidate themes for one book."""
+    if theme_profiles.empty:
+        return []
+
+    rows = theme_profiles[
+        theme_profiles["canonical_book_id"].astype(str) == str(book_id)
+    ].copy()
+    if rows.empty:
+        return []
+
+    if "support_score" in rows.columns:
+        rows["support_score"] = pd.to_numeric(
+            rows["support_score"], errors="coerce"
+        ).fillna(0.0)
+        rows = rows.sort_values("support_score", ascending=False)
+
+    candidates = []
+    for row in rows.head(limit).to_dict(orient="records"):
+        candidates.append({
+            "theme": clean_display_text(row.get("theme", "")),
+            "description": clean_display_text(row.get("theme_description", "")),
+            "support_score": float(row.get("support_score", 0.0) or 0.0),
+            "evidence_source": clean_display_text(row.get("evidence_source", "")),
+            "evidence_terms": clean_display_text(row.get("evidence_terms", "")),
+            "supporting_neighbors": clean_display_text(row.get("supporting_neighbors", "")),
+        })
+
+    return candidates
+
+
+def print_candidate_themes(themes: list[dict]) -> None:
+    """Print themes with transparent evidence labels."""
+    print()
+    print("CANDIDATE THEMES")
+    print("─" * 72)
+
+    if not themes:
+        if BOOK_THEME_PROFILES_PATH.exists():
+            print("No candidate themes met the current evidence threshold.")
+        else:
+            print(
+                "Theme profiles have not been built yet. Run "
+                "scripts/build_book_theme_profiles.py first."
+            )
+        return
+
+    for theme in themes:
+        print(f"• {theme['theme']}")
+        if theme.get("description"):
+            print(f"  {theme['description']}")
+        source = theme.get("evidence_source", "")
+        terms = theme.get("evidence_terms", "")
+        neighbors = theme.get("supporting_neighbors", "")
+        if source:
+            print(f"  Evidence source: {source}")
+        if terms:
+            print(f"  Signals: {terms}")
+        if neighbors:
+            print(f"  Related books: {neighbors}")
+
+
+# ============================================================================
 # Intelligence construction
 # ============================================================================
 
@@ -723,6 +844,7 @@ def build_book_intelligence(
     top_n: int,
     community_examples: int,
     all_community_books: bool,
+    theme_profiles: pd.DataFrame | None = None,
 ) -> dict:
     """Build a structured intelligence record."""
 
@@ -744,6 +866,11 @@ def build_book_intelligence(
         "canonical_book_id"
     ]
 
+    candidate_themes = get_book_theme_candidates(
+        book_id,
+        theme_profiles if theme_profiles is not None else pd.DataFrame(),
+    )
+
     # ------------------------------------------------------------------------
     # Semantic profile
     # ------------------------------------------------------------------------
@@ -763,7 +890,7 @@ def build_book_intelligence(
         )
 
     if not description and "semantic_text" in book.index:
-        description = clean_display_text(
+        description = extract_description_from_semantic_text(
             book["semantic_text"]
         )
 
@@ -926,6 +1053,7 @@ def build_book_intelligence(
             ),
         },
         "semantic_neighbors": neighbor_records,
+        "candidate_themes": candidate_themes,
         "leiden_community": community_record,
         "community_examples": community_records,
         "notes": {
@@ -1214,6 +1342,10 @@ def print_standard_report(
             ]
         )
 
+    print_candidate_themes(
+        intelligence.get("candidate_themes", [])
+    )
+
     print()
     print("TOP SEMANTIC NEIGHBORS")
     print("─" * 72)
@@ -1482,6 +1614,20 @@ def print_instagram_report(
             "No curated Open Library subjects."
         )
 
+    description_excerpt = profile.get("description_excerpt", "")
+    print()
+    print("DESCRIPTION EXCERPT")
+    print("─" * 72)
+    if description_excerpt:
+        print(description_excerpt)
+    else:
+        print("No source description is available in the semantic metadata.")
+
+    print()
+    print_candidate_themes(
+        intelligence.get("candidate_themes", [])
+    )
+
     print()
     print("TOP SEMANTIC NEIGHBORS")
     print("─" * 72)
@@ -1701,6 +1847,7 @@ def main() -> None:
         assignments,
         community_summary,
     ) = load_artifacts()
+    theme_profiles = load_book_theme_profiles()
 
     # ------------------------------------------------------------------------
     # Direct community inspection
@@ -1742,6 +1889,7 @@ def main() -> None:
         top_n=args.top,
         community_examples=args.community_examples,
         all_community_books=args.all_community_books,
+        theme_profiles=theme_profiles,
     )
 
     if args.format == "instagram":
